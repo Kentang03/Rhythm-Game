@@ -12,6 +12,11 @@ public enum ChartNoteType
     Catch = 2
 }
 
+public enum ChartMovementType
+{
+    Rotate = 0
+}
+
 [System.Serializable]
 public class ChartNote
 {
@@ -19,6 +24,15 @@ public class ChartNote
     public int lane;            // 1-based index
     public ChartNoteType type;
     public float length;        // In beats (used by Hold notes)
+}
+
+[System.Serializable]
+public class ChartMovement
+{
+    public float beat;
+    public ChartMovementType type;
+    public float length;        // In beats
+    public float degrees;       // + = clockwise, - = counter-clockwise
 }
 
 public class ChartEditorWindow : EditorWindow
@@ -30,19 +44,20 @@ public class ChartEditorWindow : EditorWindow
     private string artistName = string.Empty;
     private AudioClip audioClip;
     private List<ChartNote> notes = new List<ChartNote>();
+    private List<ChartMovement> movements = new List<ChartMovement>();
 
     // Snap & Subdivision synchronization
     private int snapDivision = 4; // Default subdivision = 4
-    private static readonly int[] SnapValues = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    private static readonly int[] SnapValues = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32};
     private static readonly string[] SnapLabels = {
         "2 beats", "3 beats", "4 beats", "5 beats", "6 beats", "7 beats", "8 beats",
-        "9 beats", "10 beats", "11 beats", "12 beats", "13 beats", "14 beats", "15 beats", "16 beats"
+        "9 beats", "10 beats", "11 beats", "12 beats", "13 beats", "14 beats", "15 beats", "16 beats", "24 beats", "32 beats"
     };
 
     // Timeline visualization
     private Vector2 scrollPosition;
     private float timelineWidth = 2000f;
-    private float timelineHeight = 300f;
+    private float timelineHeight = 330f;
     private float currentTime = 0f; // Playhead position in seconds
     private float timelineViewWidth = 800f;
     private float visibleMinX = 0f;
@@ -57,9 +72,10 @@ public class ChartEditorWindow : EditorWindow
     private Color measureLineColor = new Color(0.7f, 0.7f, 0.7f, 1f);
     private Color playheadColor = new Color(0.2f, 0.6f, 1f, 1f);
     private Color gridBorderColor = new Color(0.32f, 0.32f, 0.32f, 1f);
-    private static readonly Color TapColor = new Color(0.30f, 0.79f, 0.94f, 1f);
+    private static readonly Color TapColor = new Color(0.4f, 0.79f, 0.94f, 1f);
     private static readonly Color HoldColor = new Color(0.96f, 0.64f, 0.38f, 1f);
     private static readonly Color CatchColor = new Color(1f, 1f, 1f, 1f); // White
+    private static readonly Color RotateColor = new Color(0.72f, 0.45f, 0.95f, 1f);
 
     // File path
     private string projectFilePath = "";
@@ -72,18 +88,21 @@ public class ChartEditorWindow : EditorWindow
     private MethodInfo playPreviewClipMethod;
     private MethodInfo stopAllPreviewClipsMethod;
     private float laneLength = 4f;
+
     private bool showLanePreview = true;
     private float previewLeadBeats = 2f;
     private float editorContentWidth;
 
     // Layout constants
-    private const float PanelHeight = 220f;
+    private const float PanelHeight = 260f;
     private const float KeyframeRowHeight = 22f;
-    private const float KeyframeListHeight = 118f;
+    private const float KeyframeListHeight = 158f;
     private const float RulerHeight = 24f;
+    private const float MovementTrackHeight = 28f;
     private const float FooterHeight = 20f;
     private const float NoteHeadWidth = 14f;
     private const float StandardButtonHeight = 22f;
+
     private const float LanePreviewSidebarWidth = 300f;
     private const float LanePreviewSidebarGap = 8f;
 
@@ -94,8 +113,15 @@ public class ChartEditorWindow : EditorWindow
     private float holdStartBeat;
     private float holdPreviewLength;
 
+    // Movement editing
+    private bool movementToolActive = false;
+    private ChartMovementType selectedMovementType = ChartMovementType.Rotate;
+    private bool isPlacingMovement = false;
+    private float movementStartBeat;
+    private float movementPreviewLength;
+    private float rotateDegrees = 360f; // degrees used for the next Rotate block
+
     // Keyframe panel
-    private static readonly string[] FilterLabels = { "All", "Tap", "Hold", "Catch" };
     private int keyframeFilter = 0;
     private bool followPlayhead = true;
     private Vector2 keyframeScroll;
@@ -116,7 +142,12 @@ public class ChartEditorWindow : EditorWindow
     private float CurrentBeat => currentTime / SecondsPerBeat;
     private float SnapBeats => 1f / snapDivision;
     private float TimelineNoteHeadWidth => Mathf.Clamp(SecondsPerBeat * pixelsPerSecond * SnapBeats * 0.68f, 1f, NoteHeadWidth);
-    private float LaneHeight => (timelineHeight - RulerHeight - FooterHeight) / LaneCount;
+    private float LaneAreaTop => RulerHeight + MovementTrackHeight;
+    private float LaneHeight => (timelineHeight - LaneAreaTop - FooterHeight) / LaneCount;
+
+    private int tapCount = 0;
+    private int holdCount = 0;
+    private int catchCount = 0;
 
     [MenuItem("Window/Chart Editor")]
     public static void ShowWindow()
@@ -129,7 +160,6 @@ public class ChartEditorWindow : EditorWindow
     private void OnEnable()
     {
         minSize = new Vector2(1280, 850);
-
         unityEditorAssembly = typeof(AudioImporter).Assembly;
         audioUtilClass = unityEditorAssembly.GetType("UnityEditor.AudioUtil");
 
@@ -196,7 +226,7 @@ public class ChartEditorWindow : EditorWindow
         EditorGUILayout.Space(6);
 
         // 3 Uniform Columns
-        float totalWidth = editorContentWidth - 24f;
+        float totalWidth = editorContentWidth  - 24f;
         float columnWidth = Mathf.Max(280f, totalWidth / 3f);
 
         EditorGUILayout.BeginHorizontal();
@@ -216,7 +246,7 @@ public class ChartEditorWindow : EditorWindow
 
         EditorGUILayout.EndHorizontal();
 
-        EditorGUILayout.Space(6);
+        GUILayout.Space(6);
 
         // Timeline
         DrawTimeline();
@@ -225,9 +255,10 @@ public class ChartEditorWindow : EditorWindow
 
         GUILayout.Space(LanePreviewSidebarGap);
         DrawLanePreviewSidebar();
+
         EditorGUILayout.EndHorizontal();
 
-        if (Event.current.type == EventType.MouseDrag || isPlacingHold)
+        if (Event.current.type == EventType.MouseDrag || isPlacingHold || isPlacingMovement)
         {
             Repaint();
         }
@@ -279,6 +310,10 @@ public class ChartEditorWindow : EditorWindow
     private void HandleGlobalShortcuts()
     {
         Event e = Event.current;
+        if (e.type == EventType.MouseDown && e.button == 0 && EditorGUIUtility.editingTextField)
+        {
+            GUI.FocusControl(null);
+        }
         if (e.type == EventType.KeyDown)
         {
             if (e.keyCode == KeyCode.Space && !EditorGUIUtility.editingTextField)
@@ -286,8 +321,44 @@ public class ChartEditorWindow : EditorWindow
                 TogglePlayback();
                 e.Use();
             }
-            else if (e.keyCode == KeyCode.Escape && isPlacingHold)
+            else if (e.keyCode == KeyCode.Escape && (isPlacingHold || isPlacingMovement))
             {
+                isPlacingHold = false;
+                isPlacingMovement = false;
+                e.Use();
+                Repaint();
+            }
+            else if (e.keyCode == KeyCode.S && !EditorGUIUtility.editingTextField)
+            {
+                currentTime = 0f;
+                e.Use();
+                Repaint();
+            }
+            else if (e.keyCode == KeyCode.Alpha1 && !EditorGUIUtility.editingTextField)
+            {
+                selectedNoteType = ChartNoteType.Tap;
+                movementToolActive = false;
+                e.Use();
+                Repaint();
+            }
+            else if (e.keyCode == KeyCode.Alpha2 && !EditorGUIUtility.editingTextField)
+            {
+                selectedNoteType = ChartNoteType.Hold;
+                movementToolActive = false;
+                e.Use();
+                Repaint();
+            }
+            else if (e.keyCode == KeyCode.Alpha3 && !EditorGUIUtility.editingTextField)
+            {
+                selectedNoteType = ChartNoteType.Catch;
+                movementToolActive = false;
+                e.Use();
+                Repaint();
+            }
+            else if (e.keyCode == KeyCode.Alpha4 && !EditorGUIUtility.editingTextField)
+            {
+                movementToolActive = true;
+                selectedMovementType = ChartMovementType.Rotate;
                 isPlacingHold = false;
                 e.Use();
                 Repaint();
@@ -325,7 +396,7 @@ public class ChartEditorWindow : EditorWindow
         EditorGUILayout.BeginHorizontal();
         GUILayout.FlexibleSpace();
 
-        float fieldWidth = Mathf.Min(600f, position.width * 0.6f);
+        float fieldWidth = Mathf.Min(450f, position.width * 0.45f);
         EditorGUIUtility.labelWidth = 100f;
 
         EditorGUILayout.BeginVertical(GUILayout.Width(fieldWidth));
@@ -344,8 +415,6 @@ public class ChartEditorWindow : EditorWindow
     {
         EditorGUILayout.BeginVertical("box", GUILayout.Width(width), GUILayout.Height(PanelHeight));
         EditorGUILayout.LabelField("Chart Configuration", headerBoxStyle);
-
-        EditorGUILayout.Space(2);
 
         EditorGUIUtility.labelWidth = 105f;
 
@@ -374,34 +443,65 @@ public class ChartEditorWindow : EditorWindow
         EditorGUILayout.Space(4);
         laneLength = Mathf.Clamp(EditorGUILayout.FloatField("Lane Count", laneLength), 1f, 8f);
 
+        // ===== Note Type =====
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("Note Type", GUILayout.Width(105));
 
-        if (GUILayout.Toggle(selectedNoteType == ChartNoteType.Tap, "Tap", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
+        if (GUILayout.Toggle(!movementToolActive && selectedNoteType == ChartNoteType.Tap, "Tap", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
         {
             selectedNoteType = ChartNoteType.Tap;
+            movementToolActive = false;
             isPlacingHold = false;
+            isPlacingMovement = false;
         }
-        if (GUILayout.Toggle(selectedNoteType == ChartNoteType.Hold, "Hold", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
+        if (GUILayout.Toggle(!movementToolActive && selectedNoteType == ChartNoteType.Hold, "Hold", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
         {
             selectedNoteType = ChartNoteType.Hold;
+            movementToolActive = false;
+            isPlacingMovement = false;
         }
-        if (GUILayout.Toggle(selectedNoteType == ChartNoteType.Catch, "Catch", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
+        if (GUILayout.Toggle(!movementToolActive && selectedNoteType == ChartNoteType.Catch, "Catch", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
         {
             selectedNoteType = ChartNoteType.Catch;
+            movementToolActive = false;
+            isPlacingHold = false;
+            isPlacingMovement = false;
+        }
+        EditorGUILayout.EndHorizontal();
+        
+        // ===== Movement Type =====
+        EditorGUILayout.BeginHorizontal();
+        EditorGUILayout.LabelField("Movement Type", GUILayout.Width(105));
+        if (GUILayout.Toggle(movementToolActive && selectedMovementType == ChartMovementType.Rotate, "Rotate", EditorStyles.toolbarButton, GUILayout.Width(60), GUILayout.Height(StandardButtonHeight)))
+        {
+            movementToolActive = true;
+            selectedMovementType = ChartMovementType.Rotate;
             isPlacingHold = false;
         }
+        GUILayout.Space(6);
+        EditorGUILayout.LabelField("Deg", GUILayout.Width(26));
+        rotateDegrees = EditorGUILayout.FloatField(rotateDegrees, GUILayout.Width(60));
         EditorGUILayout.EndHorizontal();
 
         snapDivision = EditorGUILayout.IntPopup("Snap / Subdiv", snapDivision, SnapLabels, SnapValues);
 
-        if (selectedNoteType == ChartNoteType.Hold)
+        if (movementToolActive)
+        {
+            EditorGUILayout.LabelField("Rotate: click Movement track (start), click again (end). Esc cancel, right-click delete.", hintStyle);
+        }
+        else if (selectedNoteType == ChartNoteType.Hold)
         {
             EditorGUILayout.LabelField("Hold Mode: Click 1st beat (start), click 2nd beat (end). Esc to cancel.", hintStyle);
         }
         else
         {
             EditorGUILayout.LabelField("Click lane to place note. Right-click note to delete.", hintStyle);
+        }
+
+        if (GUILayout.Button("Clear Note", GUILayout.Height(StandardButtonHeight), GUILayout.Width(70)))
+        {
+            notes.Clear();
+            keyframeView.Clear();
         }
 
         EditorGUILayout.EndVertical();
@@ -411,7 +511,6 @@ public class ChartEditorWindow : EditorWindow
     {
         EditorGUILayout.BeginVertical("box", GUILayout.Width(width), GUILayout.Height(PanelHeight));
 
-        // Alignment Fix: Place "+ Add music" on the exact same header row
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("Audio Playback", headerBoxStyle);
         if (GUILayout.Button(audioClip != null ? "Change" : "+ Add music", GUILayout.Width(82), GUILayout.Height(20)))
@@ -420,7 +519,6 @@ public class ChartEditorWindow : EditorWindow
         }
         EditorGUILayout.EndHorizontal();
 
-        // Track title / status
         GUILayout.Label(audioClip != null ? audioClip.name : "No music loaded", mutedLabel, GUILayout.Height(18));
 
         EditorGUILayout.Space(4);
@@ -449,7 +547,8 @@ public class ChartEditorWindow : EditorWindow
         GUILayout.FlexibleSpace();
         EditorGUILayout.EndHorizontal();
 
-        // Seek Bar
+        EditorGUILayout.Space(6);
+
         EditorGUI.BeginChangeCheck();
         float seek = GUILayout.HorizontalSlider(currentTime, 0f, duration);
         if (EditorGUI.EndChangeCheck())
@@ -457,7 +556,6 @@ public class ChartEditorWindow : EditorWindow
             SeekTo(seek);
         }
 
-        // Space added to push "Controls" label down away from the slider bar
         EditorGUILayout.Space(14);
         GUILayout.Label("Controls:\n• Scroll Wheel: Move Timeline Left/Right\n• Ctrl/Cmd + Scroll Wheel: Zoom In/Out\n• Space: Play / Pause", hintStyle);
 
@@ -518,6 +616,27 @@ public class ChartEditorWindow : EditorWindow
     private void DrawKeyframePanel(float width)
     {
         EnsureKeyframeView();
+        tapCount = 0;
+        holdCount = 0;
+        catchCount = 0;
+
+        for (int i = 0; i < notes.Count; i++)
+        {
+            ChartNote note = notes[i];
+            if (note.type == ChartNoteType.Tap)
+            {
+                tapCount++;
+            }
+            else if (note.type == ChartNoteType.Hold)
+            {
+                holdCount++;
+            }
+            else if (note.type == ChartNoteType.Catch)
+            {
+                catchCount++;
+            }
+        }
+        string[] FilterLabels = { $"All ({notes.Count})", $"Tap ({tapCount})", $"Hold ({holdCount})", $"Catch ({catchCount})" };
 
         EditorGUILayout.BeginVertical("box", GUILayout.Width(width), GUILayout.Height(PanelHeight));
 
@@ -535,19 +654,18 @@ public class ChartEditorWindow : EditorWindow
 
         EditorGUILayout.BeginHorizontal();
         EditorGUI.BeginChangeCheck();
-        keyframeFilter = GUILayout.Toolbar(keyframeFilter, FilterLabels, GUILayout.Width(170), GUILayout.Height(StandardButtonHeight));
+        keyframeFilter = GUILayout.Toolbar(keyframeFilter, FilterLabels, GUILayout.Width(250), GUILayout.Height(StandardButtonHeight));
         if (EditorGUI.EndChangeCheck())
         {
             keyframeViewDirty = true;
         }
         GUILayout.FlexibleSpace();
-        EditorGUILayout.Space(12);
         followPlayhead = GUILayout.Toggle(followPlayhead, new GUIContent("Follow", "Auto-scroll list with playhead"), GUILayout.Width(55));
         EditorGUILayout.EndHorizontal();
 
         EnsureKeyframeView();
 
-        EditorGUILayout.Space(15);
+        EditorGUILayout.Space(2);
 
         // Excel Table Header with Box Separators
         Rect header = GUILayoutUtility.GetRect(0, 20, GUILayout.ExpandWidth(true));
@@ -565,7 +683,7 @@ public class ChartEditorWindow : EditorWindow
         EditorGUI.DrawRect(new Rect(header.x + col1W + col2W, header.y, 1f, header.height), gridBorderColor);
         EditorGUI.DrawRect(new Rect(header.x, header.y + header.height - 1f, header.width, 1f), gridBorderColor);
 
-        Rect listRect = GUILayoutUtility.GetRect(0, KeyframeListHeight, GUILayout.ExpandWidth(true));
+        Rect listRect = GUILayoutUtility.GetRect(0, KeyframeListHeight - 20, GUILayout.ExpandWidth(true));
         EditorGUI.DrawRect(listRect, new Color(0.16f, 0.16f, 0.16f, 1f));
         DrawKeyframeList(listRect, col1W, col2W);
 
@@ -768,27 +886,31 @@ public class ChartEditorWindow : EditorWindow
         }
     }
 
+    // Overlap Prevention Helper
     private bool CanPlaceNote(int lane, float startBeat, float endBeat, ChartNoteType type, ChartNote ignoreNote = null)
     {
-        if (type == ChartNoteType.Catch)
-            return true;
-
+        if (type == ChartNoteType.Catch) return true;
         for (int i = 0; i < notes.Count; i++)
         {
             ChartNote n = notes[i];
             if (n == ignoreNote || n.lane != lane) continue;
 
-            if (n.type == ChartNoteType.Catch) continue;
+            // RULE 2: Catch notes can coexist with Tap/Hold notes at the same beat or within a Hold duration,
+            // but cannot stack on another Catch note (handled by Rule 1 above).
+            if (n.type == ChartNoteType.Catch)
+            {
+                continue;
+            }
 
+            // RULE 3: Tap & Hold overlap rules
             float existingStart = n.beat;
             float existingEnd = (n.type == ChartNoteType.Hold) ? (n.beat + n.length) : n.beat;
 
             float newStart = startBeat;
             float newEnd = (type == ChartNoteType.Hold) ? endBeat : startBeat;
 
-            // Include both endpoints so a Tap cannot share the Hold's start/end beat,
-            // and duplicate notes cannot occupy the exact same lane and beat.
             const float overlapTolerance = 0.0001f;
+
             if (newStart <= existingEnd + overlapTolerance && newEnd >= existingStart - overlapTolerance)
             {
                 return false;
@@ -829,6 +951,127 @@ public class ChartEditorWindow : EditorWindow
         keyframeViewDirty = true;
     }
 
+    // ===== Movement helpers =====
+
+    private bool CanPlaceMovement(ChartMovementType type, float startBeat, float endBeat, ChartMovement ignore = null)
+    {
+        const float tol = 0.0001f;
+        for (int i = 0; i < movements.Count; i++)
+        {
+            ChartMovement m = movements[i];
+            if (m == ignore || m.type != type) continue;
+
+            float mEnd = m.beat + m.length;
+            if (startBeat < mEnd - tol && endBeat > m.beat + tol) return false;
+        }
+        return true;
+    }
+
+    private void AddMovement(ChartMovementType type, float beat, float length, float degrees)
+    {
+        if (length <= 0f || Mathf.Approximately(degrees, 0f)) return;
+        if (!CanPlaceMovement(type, beat, beat + length)) return;
+
+        movements.Add(new ChartMovement { beat = beat, type = type, length = length, degrees = degrees });
+        SortMovements();
+        Repaint();
+    }
+
+    private void SortMovements()
+    {
+        movements.Sort((a, b) => a.beat.CompareTo(b.beat));
+    }
+
+    private Rect GetMovementRect(float beat, float length)
+    {
+        float x = beat * SecondsPerBeat * pixelsPerSecond;
+        float w = Mathf.Max(2f, length * SecondsPerBeat * pixelsPerSecond);
+        return new Rect(x, RulerHeight + 2f, w, MovementTrackHeight - 4f);
+    }
+
+    private ChartMovement HitTestMovement(Vector2 position)
+    {
+        for (int i = movements.Count - 1; i >= 0; i--)
+        {
+            ChartMovement m = movements[i];
+            if (GetMovementRect(m.beat, m.length).Contains(position)) return m;
+        }
+        return null;
+    }
+
+    private void BeginPlaceMovement(float localX)
+    {
+        float beat = SnapBeat(localX);
+        if (CanPlaceMovement(selectedMovementType, beat, beat + SnapBeats))
+        {
+            isPlacingMovement = true;
+            movementStartBeat = beat;
+            movementPreviewLength = SnapBeats;
+        }
+    }
+
+    private void DrawMovements()
+    {
+        // Background track
+        EditorGUI.DrawRect(new Rect(0, RulerHeight, timelineWidth, MovementTrackHeight), new Color(0.15f, 0.15f, 0.19f, 1f));
+        EditorGUI.DrawRect(new Rect(0, RulerHeight, timelineWidth, 2f), gridColor);
+
+        for (int i = 0; i < movements.Count; i++)
+        {
+            ChartMovement m = movements[i];
+            Rect r = GetMovementRect(m.beat, m.length);
+            if (r.xMax < visibleMinX || r.xMin > visibleMaxX) continue;
+
+            Color c = RotateColor;
+            c.a = 0.85f;
+            EditorGUI.DrawRect(r, c);
+            if (r.width > 90f)
+            {
+                GUI.Label(r, "Rotate " + m.degrees.ToString("0.##", Inv) + "° / " + m.length.ToString("0.##", Inv) + "b", EditorStyles.miniLabel);
+            }
+        }
+
+        if (isPlacingMovement)
+        {
+            Rect preview = GetMovementRect(movementStartBeat, movementPreviewLength);
+            Color c = RotateColor;
+            c.a = 0.5f;
+            EditorGUI.DrawRect(preview, c);
+        }
+
+        GUI.Label(new Rect(scrollPosition.x + 4f, RulerHeight + 4f, 90f, 18f), "Movement", mutedLabel);
+    }
+
+    private float GetPreviewRotation()
+    {
+        float beat = CurrentBeat;
+        float total = 0f;
+
+        for (int i = 0; i < movements.Count; i++)
+        {
+            ChartMovement m = movements[i];
+            if (m.type != ChartMovementType.Rotate || m.length <= 0f) continue;
+
+            if (beat >= m.beat + m.length)
+            {
+                total += m.degrees;                                                // block finished
+            }
+            else if (beat > m.beat)
+            {
+                total += Mathf.Clamp01((beat - m.beat) / m.length) * m.degrees;    // block in progress
+                break;
+            }
+            else
+            {
+                break; // next block hasn't started (list is sorted)
+            }
+        }
+
+        return total;
+    }
+
+    // ===== Timeline helpers =====
+
     private float SnapBeat(float localX)
     {
         float beat = localX / pixelsPerSecond / SecondsPerBeat;
@@ -838,8 +1081,8 @@ public class ChartEditorWindow : EditorWindow
 
     private int LaneFromY(float y)
     {
-        if (y < RulerHeight || y > timelineHeight - FooterHeight) return -1;
-        int lane = Mathf.FloorToInt((y - RulerHeight) / LaneHeight) + 1;
+        if (y < LaneAreaTop || y > timelineHeight - FooterHeight) return -1;
+        int lane = Mathf.FloorToInt((y - LaneAreaTop) / LaneHeight) + 1;
         return (lane >= 1 && lane <= LaneCount) ? lane : -1;
     }
 
@@ -847,7 +1090,7 @@ public class ChartEditorWindow : EditorWindow
     {
         float laneHeight = LaneHeight;
         float x = beat * SecondsPerBeat * pixelsPerSecond;
-        float y = RulerHeight + (lane - 1) * laneHeight + 3f;
+        float y = LaneAreaTop + (lane - 1) * laneHeight + 3f;
         float headWidth = TimelineNoteHeadWidth;
         float width = headWidth;
 
@@ -998,6 +1241,7 @@ public class ChartEditorWindow : EditorWindow
         EditorGUI.DrawRect(new Rect(0, 0, timelineWidth, RulerHeight), new Color(0.17f, 0.17f, 0.17f, 1f));
 
         DrawGridLines();
+        DrawMovements();
         DrawNotes();
         DrawPlayhead();
 
@@ -1064,7 +1308,7 @@ public class ChartEditorWindow : EditorWindow
         for (int gridLane = 0; gridLane <= laneCount; gridLane++)
         {
             float lineThickness = 2f;
-            float yPos = RulerHeight + laneHeight * gridLane;
+            float yPos = LaneAreaTop + laneHeight * gridLane;
 
             Rect laneRect = new Rect(0, yPos, timelineWidth, lineThickness);
             EditorGUI.DrawRect(laneRect, gridColor);
@@ -1088,180 +1332,6 @@ public class ChartEditorWindow : EditorWindow
         };
         Handles.DrawAAConvexPolygon(trianglePoints);
         Handles.EndGUI();
-    }
-
-    private void DrawLanePreviewSidebar()
-    {
-        EditorGUILayout.BeginVertical("box", GUILayout.Width(LanePreviewSidebarWidth), GUILayout.ExpandHeight(true));
-
-        EditorGUILayout.BeginHorizontal();
-        EditorGUILayout.LabelField("Lane Preview", headerBoxStyle);
-        if (GUILayout.Button(showLanePreview ? "Hide" : "Show", EditorStyles.toolbarButton, GUILayout.Width(48)))
-        {
-            showLanePreview = !showLanePreview;
-        }
-        EditorGUILayout.EndHorizontal();
-
-        if (showLanePreview)
-        {
-            EditorGUILayout.LabelField("Beat " + CurrentBeat.ToString("0.00", Inv), beatStyle);
-            EditorGUILayout.LabelField(isPlaying ? "Playing chart preview" : "Play or scrub to preview notes", mutedLabel);
-            EditorGUILayout.LabelField("Approach (beats)", mutedLabel);
-            previewLeadBeats = EditorGUILayout.Slider(previewLeadBeats, 0.5f, 8f);
-
-            Rect previewRect = GUILayoutUtility.GetRect(0f, 146f, GUILayout.ExpandWidth(true), GUILayout.ExpandHeight(true));
-            DrawLanePreviewContents(previewRect);
-        }
-        else
-        {
-            GUILayout.FlexibleSpace();
-        }
-
-        EditorGUILayout.EndVertical();
-    }
-
-    private void DrawLanePreviewContents(Rect previewRect)
-    {
-        EditorGUI.DrawRect(previewRect, new Color(0.12f, 0.13f, 0.16f, 1f));
-
-        float arenaSize = Mathf.Max(120f, Mathf.Min(previewRect.width - 24f, previewRect.height - 42f));
-        float armLength = arenaSize * 0.43f;
-        float crossThickness = Mathf.Clamp(arenaSize * 0.18f, 30f, 48f);
-        Vector2 center = previewRect.center;
-        float missBeats = 1f;
-
-        // Each lane runs from its outer end toward the shared judgment point.
-        for (int laneIndex = 0; laneIndex < LaneCount; laneIndex++)
-        {
-            Vector2 direction = GetPreviewLaneDirection(laneIndex);
-            Vector2 perpendicular = new Vector2(-direction.y, direction.x);
-            int armLaneCount = GetPreviewLaneCountForArm(laneIndex % 4);
-            int parallelIndex = laneIndex / 4;
-            float stripThickness = crossThickness / armLaneCount;
-            float laneOffset = (parallelIndex - (armLaneCount - 1) * 0.5f) * stripThickness;
-            Vector2 laneCenter = center + perpendicular * laneOffset;
-            Vector2 outerPoint = laneCenter - direction * armLength;
-
-            Rect laneRect = GetLaneStripRect(outerPoint, laneCenter, direction, stripThickness - 1f);
-            EditorGUI.DrawRect(laneRect, new Color(0.31f, 0.33f, 0.38f, 1f));
-
-            Vector2 labelPoint = outerPoint - direction * 10f;
-            GUI.Label(new Rect(labelPoint.x - 20f, labelPoint.y - 8f, 40f, 16f), "L" + (laneIndex + 1), rowCenterStyle);
-        }
-
-        float currentBeat = CurrentBeat;
-        float safeLeadBeats = Mathf.Max(0.01f, previewLeadBeats);
-
-        for (int i = 0; i < notes.Count; i++)
-        {
-            ChartNote note = notes[i];
-            if (note == null || note.lane < 1 || note.lane > LaneCount) continue;
-
-            bool isHold = note.type == ChartNoteType.Hold;
-            float endBeat = isHold ? note.beat + Mathf.Max(0f, note.length) : note.beat;
-            bool inPreviewRange = isHold
-                ? note.beat <= currentBeat + safeLeadBeats && endBeat >= currentBeat - missBeats
-                : note.beat >= currentBeat - missBeats && note.beat <= currentBeat + safeLeadBeats;
-            if (!inPreviewRange) continue;
-
-            int laneIndex = note.lane - 1;
-            Vector2 direction = GetPreviewLaneDirection(laneIndex);
-            Vector2 perpendicular = new Vector2(-direction.y, direction.x);
-            int armLaneCount = GetPreviewLaneCountForArm(laneIndex % 4);
-            int parallelIndex = laneIndex / 4;
-            float stripThickness = crossThickness / armLaneCount;
-            float laneOffset = (parallelIndex - (armLaneCount - 1) * 0.5f) * stripThickness;
-            Vector2 laneCenter = center + perpendicular * laneOffset;
-            Vector2 outerPoint = laneCenter - direction * armLength;
-
-            float startProgress = Mathf.Clamp01(1f - (note.beat - currentBeat) / safeLeadBeats);
-            Vector2 notePoint = Vector2.Lerp(outerPoint, laneCenter, startProgress);
-            float fadeBeat = isHold ? endBeat : note.beat;
-            float alpha = fadeBeat < currentBeat
-                ? Mathf.Clamp01(1f - (currentBeat - fadeBeat) / missBeats)
-                : 1f;
-            Color noteColor = note.type == ChartNoteType.Tap ? TapColor
-                : (note.type == ChartNoteType.Hold ? HoldColor : CatchColor);
-
-            if (isHold)
-            {
-                float endProgress = Mathf.Clamp01(1f - (endBeat - currentBeat) / safeLeadBeats);
-                Vector2 holdEndPoint = Vector2.Lerp(outerPoint, laneCenter, endProgress);
-                Color bodyColor = noteColor;
-                bodyColor.a *= 0.58f * alpha;
-                DrawLanePreviewHold(notePoint, holdEndPoint, direction, stripThickness, bodyColor);
-            }
-            noteColor.a *= alpha;
-            float markerLength = note.type == ChartNoteType.Catch ? 6f : 9f;
-            DrawLanePreviewMarker(notePoint, direction, stripThickness, markerLength, noteColor);
-        }
-
-        float targetSize = Mathf.Max(18f, crossThickness * 0.48f);
-        EditorGUI.DrawRect(new Rect(center.x - targetSize * 0.5f, center.y - targetSize * 0.5f, targetSize, targetSize), new Color(1f, 0.84f, 0.35f, 1f));
-        EditorGUI.DrawRect(new Rect(center.x - 4f, center.y - 4f, 8f, 8f), new Color(0.12f, 0.13f, 0.16f, 1f));
-        GUI.Label(new Rect(previewRect.x + 10f, previewRect.yMax - 19f, previewRect.width - 20f, 14f),
-            "L1 kiri  |  L2 atas  |  L3 kanan  |  L4 bawah",
-            mutedLabel);
-    }
-
-    private Vector2 GetPreviewLaneDirection(int laneIndex)
-    {
-        switch (laneIndex % 4)
-        {
-            case 0: return new Vector2(1f, 0f);  // Left to center
-            case 1: return new Vector2(0f, 1f);  // Top to center
-            case 2: return new Vector2(-1f, 0f); // Right to center
-            default: return new Vector2(0f, -1f); // Bottom to center
-        }
-    }
-
-    private int GetPreviewLaneCountForArm(int armIndex)
-    {
-        int count = 0;
-        for (int laneIndex = armIndex; laneIndex < LaneCount; laneIndex += 4)
-        {
-            count++;
-        }
-        return Mathf.Max(1, count);
-    }
-
-    private Rect GetLaneStripRect(Vector2 outerPoint, Vector2 centerPoint, Vector2 direction, float thickness)
-    {
-        if (Mathf.Abs(direction.x) > 0.5f)
-        {
-            return new Rect(
-                Mathf.Min(outerPoint.x, centerPoint.x),
-                centerPoint.y - thickness * 0.5f,
-                Mathf.Abs(centerPoint.x - outerPoint.x),
-                thickness);
-        }
-
-        return new Rect(
-            centerPoint.x - thickness * 0.5f,
-            Mathf.Min(outerPoint.y, centerPoint.y),
-            thickness,
-            Mathf.Abs(centerPoint.y - outerPoint.y));
-    }
-
-    private void DrawLanePreviewMarker(Vector2 point, Vector2 direction, float laneThickness, float markerLength, Color color)
-    {
-        float markerWidth = Mathf.Max(7f, laneThickness * 0.72f);
-        Rect marker = Mathf.Abs(direction.x) > 0.5f
-            ? new Rect(point.x - markerLength * 0.5f, point.y - markerWidth * 0.5f, markerLength, markerWidth)
-            : new Rect(point.x - markerWidth * 0.5f, point.y - markerLength * 0.5f, markerWidth, markerLength);
-        EditorGUI.DrawRect(marker, color);
-    }
-
-    private void DrawLanePreviewHold(Vector2 start, Vector2 end, Vector2 direction, float laneThickness, Color color)
-    {
-        float bodyThickness = Mathf.Max(3f, laneThickness * 0.38f);
-        Rect body = Mathf.Abs(direction.x) > 0.5f
-            ? new Rect(Mathf.Min(start.x, end.x), start.y - bodyThickness * 0.5f, Mathf.Abs(end.x - start.x), bodyThickness)
-            : new Rect(start.x - bodyThickness * 0.5f, Mathf.Min(start.y, end.y), bodyThickness, Mathf.Abs(end.y - start.y));
-        if (body.width > 0f && body.height > 0f)
-        {
-            EditorGUI.DrawRect(body, color);
-        }
     }
 
     private bool isScrubbing = false;
@@ -1291,7 +1361,9 @@ public class ChartEditorWindow : EditorWindow
         }
 
         Rect rulerRect = new Rect(0, 0, timelineWidth, RulerHeight);
-        Rect laneAreaRect = new Rect(0, RulerHeight, timelineWidth, timelineHeight - RulerHeight - FooterHeight);
+        Rect movementAreaRect = new Rect(0, RulerHeight, timelineWidth, MovementTrackHeight);
+        Rect fullTrackRect = new Rect(0, RulerHeight, timelineWidth, timelineHeight - RulerHeight - FooterHeight);
+        Rect laneAreaRect = new Rect(0, LaneAreaTop, timelineWidth, timelineHeight - LaneAreaTop - FooterHeight);
 
         if (isPlacingHold && laneAreaRect.Contains(e.mousePosition))
         {
@@ -1310,6 +1382,23 @@ public class ChartEditorWindow : EditorWindow
             }
         }
 
+        if (isPlacingMovement && fullTrackRect.Contains(e.mousePosition))
+        {
+            float mouseBeat = SnapBeat(e.mousePosition.x);
+            if (mouseBeat > movementStartBeat)
+            {
+                float desiredLength = mouseBeat - movementStartBeat;
+                if (CanPlaceMovement(selectedMovementType, movementStartBeat, movementStartBeat + desiredLength))
+                {
+                    movementPreviewLength = desiredLength;
+                }
+            }
+            else
+            {
+                movementPreviewLength = SnapBeats;
+            }
+        }
+
         switch (e.type)
         {
             case EventType.MouseDown:
@@ -1317,6 +1406,40 @@ public class ChartEditorWindow : EditorWindow
                 {
                     isScrubbing = true;
                     SetTimeFromMouse(e.mousePosition.x);
+                    e.Use();
+                }
+                else if (e.button == 0 && movementToolActive && fullTrackRect.Contains(e.mousePosition))
+                {
+                    if (isPlacingMovement)
+                    {
+                        float targetBeat = SnapBeat(e.mousePosition.x);
+                        if (targetBeat > movementStartBeat)
+                        {
+                            AddMovement(selectedMovementType, movementStartBeat, targetBeat - movementStartBeat, rotateDegrees);
+                        }
+                        isPlacingMovement = false;
+                    }
+                    else if (movementAreaRect.Contains(e.mousePosition))
+                    {
+                        BeginPlaceMovement(e.mousePosition.x);
+                    }
+                    e.Use();
+                }
+                else if (e.button == 1 && movementAreaRect.Contains(e.mousePosition))
+                {
+                    if (isPlacingMovement)
+                    {
+                        isPlacingMovement = false;
+                    }
+                    else
+                    {
+                        ChartMovement hitMove = HitTestMovement(e.mousePosition);
+                        if (hitMove != null)
+                        {
+                            movements.Remove(hitMove);
+                            Repaint();
+                        }
+                    }
                     e.Use();
                 }
                 else if (e.button == 0 && laneAreaRect.Contains(e.mousePosition))
@@ -1383,6 +1506,175 @@ public class ChartEditorWindow : EditorWindow
             case EventType.MouseLeaveWindow:
                 isScrubbing = false;
                 break;
+        }
+    }
+
+    private void DrawLanePreviewSidebar()
+    {
+        EditorGUILayout.BeginVertical("box", GUILayout.Width(LanePreviewSidebarWidth), GUILayout.ExpandHeight(true));
+
+        EditorGUILayout.BeginHorizontal();
+        EditorGUILayout.LabelField("Lane Preview", headerBoxStyle);
+        if (GUILayout.Button(showLanePreview ? "Hide" : "Show", EditorStyles.toolbarButton, GUILayout.Width(48)))
+        {
+            showLanePreview = !showLanePreview;
+        }
+        EditorGUILayout.EndHorizontal();
+
+        if (showLanePreview)
+        {
+            EditorGUILayout.LabelField("Beat " + CurrentBeat.ToString("0.00", Inv), beatStyle);
+            EditorGUILayout.LabelField(isPlaying ? "Playing chart preview" : "Play or scrub to preview notes", mutedLabel);
+            EditorGUILayout.LabelField("Approach (beats)", mutedLabel);
+            previewLeadBeats = EditorGUILayout.Slider(previewLeadBeats, 0.5f, 8f);
+
+            Rect previewRect = GUILayoutUtility.GetRect(0f, 146f, GUILayout.ExpandWidth(true), GUILayout.ExpandHeight(true));
+            DrawLanePreviewContents(previewRect);
+        }
+        else
+        {
+            GUILayout.FlexibleSpace();
+        }
+
+        EditorGUILayout.EndVertical();
+    }
+
+    private void DrawLanePreviewContents(Rect previewRect)
+    {
+        EditorGUI.DrawRect(previewRect, new Color(0.12f, 0.13f, 0.16f, 1f));
+
+        float arenaSize = Mathf.Max(120f, Mathf.Min(previewRect.width - 48f, previewRect.height - 62f));
+        float armLength = arenaSize * 0.50f;
+        float crossThickness = Mathf.Clamp(arenaSize * 0.18f, 20f, 30f);
+        Vector2 center = previewRect.center;
+        float missBeats = 1f;
+
+        // Apply Rotate movement to the whole lane cross
+        Matrix4x4 prevMatrix = GUI.matrix;
+        GUIUtility.RotateAroundPivot(GetPreviewRotation(), center);
+
+        for (int laneIndex = 0; laneIndex < LaneCount; laneIndex++)
+        {
+            Vector2 direction = GetPreviewLaneDirection(laneIndex);
+            Vector2 perpendicular = new Vector2(-direction.y, direction.x);
+            int armLaneCount = GetPreviewLaneCountForArm(laneIndex % 4);
+            int parallelIndex = laneIndex / 4;
+            float stripThickness = crossThickness / armLaneCount;
+            float laneOffset = (parallelIndex - (armLaneCount - 1) * 0.5f) * stripThickness;
+            Vector2 laneCenter = center + perpendicular * laneOffset;
+            Vector2 outerPoint = laneCenter - direction * armLength;
+
+            Rect laneRect = GetLaneStripRect(outerPoint, laneCenter, direction, stripThickness - 1f);
+            EditorGUI.DrawRect(laneRect, new Color(0.31f, 0.33f, 0.38f, 1f));
+
+            Vector2 labelPoint = outerPoint - direction * 10f;
+            GUI.Label(new Rect(labelPoint.x - 20f, labelPoint.y - 8f, 40f, 16f), "L" + (laneIndex + 1), rowCenterStyle);
+        }
+
+        float currentBeat = CurrentBeat;
+        float safeLeadBeats = Mathf.Max(0.01f, previewLeadBeats);
+
+        for (int i = 0; i < notes.Count; i++)
+        {
+            ChartNote note = notes[i];
+            if (note == null || note.lane < 1 || note.lane > LaneCount) continue;
+
+            bool isHold = note.type == ChartNoteType.Hold;
+            float endBeat = isHold ? note.beat + Mathf.Max(0f, note.length) : note.beat;
+            bool inPreviewRange = isHold
+                ? note.beat <= currentBeat + safeLeadBeats && endBeat >= currentBeat - missBeats
+                : note.beat >= currentBeat - missBeats && note.beat <= currentBeat + safeLeadBeats;
+            if (!inPreviewRange) continue;
+
+            int laneIndex = note.lane - 1;
+            Vector2 direction = GetPreviewLaneDirection(laneIndex);
+            Vector2 perpendicular = new Vector2(-direction.y, -direction.x);
+            int armLaneCount = GetPreviewLaneCountForArm(laneIndex % 4);
+            int parallelIndex = laneIndex / 4;
+            float stripThickness = crossThickness / armLaneCount;
+            float laneOffset = (parallelIndex - (armLaneCount - 1) * 0.5f) * stripThickness;
+            Vector2 laneCenter = center + perpendicular * laneOffset;
+            Vector2 outerPoint = laneCenter - direction * armLength;
+
+            float startProgress = Mathf.Clamp01(1f - (note.beat - currentBeat) / safeLeadBeats);
+            Vector2 notePoint = Vector2.Lerp(outerPoint, laneCenter, startProgress);
+            float fadeBeat = isHold ? endBeat : note.beat;
+            float alpha = fadeBeat < currentBeat
+                ? Mathf.Clamp01(1f - (currentBeat - fadeBeat) / missBeats) : 1f;
+            Color noteColor = note.type == ChartNoteType.Tap ? TapColor : (note.type == ChartNoteType.Hold ? HoldColor : CatchColor);
+
+            if (isHold)
+            {
+                float endProgress = Mathf.Clamp01(1f - (endBeat - currentBeat) / safeLeadBeats);
+                Vector2 holdEndPoint = Vector2.Lerp(outerPoint, laneCenter, endProgress);
+                Color bodyColor = noteColor;
+                bodyColor.a *= 0.58f * alpha;
+                DrawLanePreviewHold(notePoint, holdEndPoint, direction, stripThickness, bodyColor);
+            }
+            noteColor.a *= alpha;
+            float markerLength = note.type == ChartNoteType.Catch ? 6f : 9f;
+            DrawLanePreviewMarker(notePoint, direction, stripThickness, markerLength, noteColor);
+        }
+
+        GUI.matrix = prevMatrix;
+
+        float targetSize = Mathf.Max(18f, crossThickness * 0.48f);
+        EditorGUI.DrawRect(new Rect(center.x - targetSize * 0.5f, center.y - targetSize * 0.5f, targetSize, targetSize), new Color(1f, 0.34f, 0.35f, 1f));
+        EditorGUI.DrawRect(new Rect(center.x - 4f, center.y - 4f, 8f, 8f), new Color(0.12f, 0.13f, 0.16f, 1f));
+        GUI.Label(new Rect(previewRect.x + 10f, previewRect.yMax - 19f, previewRect.width - 20f, 14f), "L1 kiri | L2 atas | L3 kanan | L4 bawah", mutedLabel);
+    }
+
+    private Vector2 GetPreviewLaneDirection(int laneIndex)
+    {
+        switch (laneIndex % 4)
+        {
+            case 0: return new Vector2(1f, 0f); // left to center
+            case 1: return new Vector2(0f, 1f); // top to center
+            case 2: return new Vector2(-1f, 0f); // right to center
+            default: return new Vector2(0f, -1f); // bottom to center
+        }
+    }
+
+    private int GetPreviewLaneCountForArm(int armIndex)
+    {
+        int count = 0;
+        for (int laneIndex = armIndex; laneIndex < LaneCount; laneIndex += 4)
+        {
+            count++;
+        }
+        return Mathf.Max(1, count);
+    }
+
+    private Rect GetLaneStripRect(Vector2 outerPoint, Vector2 centerPoint, Vector2 direction, float thickness)
+    {
+        if (Mathf.Abs(direction.x) > 0.5f)
+        {
+            return new Rect(Mathf.Min(outerPoint.x, centerPoint.x), centerPoint.y - thickness * 0.5f,
+                Mathf.Abs(centerPoint.x - outerPoint.x), thickness);
+        }
+
+        return new Rect(centerPoint.x - thickness * 0.5f, Mathf.Min(outerPoint.y, centerPoint.y),
+            thickness, Mathf.Abs(centerPoint.y - outerPoint.y));
+    }
+
+    private void DrawLanePreviewMarker(Vector2 point, Vector2 direction, float laneThickness, float markerLength, Color color)
+    {
+        float markerWidth = Mathf.Max(7f, laneThickness * 0.72f);
+        Rect marker = Mathf.Abs(direction.x) > 0.5f
+            ? new Rect(point.x - markerLength * 0.5f, point.y - markerWidth * 0.5f, markerLength, markerWidth)
+            : new Rect(point.x - markerWidth * 0.5f, point.y - markerLength * 0.5f, markerWidth, markerLength);
+        EditorGUI.DrawRect(marker, color);
+    }
+
+    private void DrawLanePreviewHold(Vector2 start, Vector2 end, Vector2 direction, float laneThickness, Color color)
+    {
+        float bodyThickness = Mathf.Max(3f, laneThickness * 0.38f);
+        Rect body = Mathf.Abs(direction.x) > 0.5f
+            ? new Rect(Mathf.Min(start.x, end.x), start.y - bodyThickness * 0.5f, Mathf.Abs(end.x - start.x), bodyThickness)
+            : new Rect(start.x - bodyThickness * 0.5f, Mathf.Min(start.y, end.y), bodyThickness, Mathf.Abs(end.y - start.y));
+        if (body.width > 0f && body.height > 0f) 
+        {
+            EditorGUI.DrawRect(body, color);
         }
     }
 
@@ -1502,7 +1794,10 @@ public class ChartEditorWindow : EditorWindow
         audioClip = null;
 
         notes.Clear();
+        movements.Clear();
         isPlacingHold = false;
+        isPlacingMovement = false;
+        movementToolActive = false;
         keyframeViewDirty = true;
         keyframeScroll = Vector2.zero;
 
@@ -1539,6 +1834,16 @@ public class ChartEditorWindow : EditorWindow
                 isPlacingHold = false;
                 keyframeScroll = Vector2.zero;
                 SortNotes();
+
+                movements = data.movements != null ? new List<ChartMovement>(data.movements) : new List<ChartMovement>();
+                isPlacingMovement = false;
+                SortMovements();
+
+                // Backward compatibility: movements saved without degrees default to a full turn
+                for (int i = 0; i < movements.Count; i++)
+                {
+                    if (Mathf.Approximately(movements[i].degrees, 0f)) movements[i].degrees = 360f;
+                }
 
                 if (!string.IsNullOrEmpty(data.audioClipPath))
                 {
@@ -1584,7 +1889,8 @@ public class ChartEditorWindow : EditorWindow
                     duration = duration,
                     audioClipPath = audioClip != null ? AssetDatabase.GetAssetPath(audioClip) : "",
                     laneCount = LaneCount,
-                    notes = new List<ChartNote>(notes)
+                    notes = new List<ChartNote>(notes),
+                    movements = new List<ChartMovement>(movements)
                 };
 
                 string jsonContent = JsonUtility.ToJson(data, true);
@@ -1614,4 +1920,5 @@ public class ChartProjectData
     public string audioClipPath;
     public int laneCount;
     public List<ChartNote> notes = new List<ChartNote>();
+    public List<ChartMovement> movements = new List<ChartMovement>();
 }
