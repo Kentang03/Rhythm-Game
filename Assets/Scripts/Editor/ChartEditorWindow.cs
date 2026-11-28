@@ -12,6 +12,12 @@ public enum ChartNoteType
     Catch = 2
 }
 
+// ===== [ROTATE - Langkah 1] Data movement =====
+public enum ChartMovementType
+{
+    Rotate = 0
+}
+
 [System.Serializable]
 public class ChartNote
 {
@@ -19,6 +25,16 @@ public class ChartNote
     public int lane;            // 1-based index
     public ChartNoteType type;
     public float length;        // In beats (used by Hold notes)
+}
+
+// ===== [ROTATE - Langkah 1] Data movement =====
+[System.Serializable]
+public class ChartMovement
+{
+    public float beat;
+    public ChartMovementType type;
+    public float length;        // dalam beat
+    public float degrees;       // + searah jarum jam, - berlawanan
 }
 
 public class ChartEditorWindow : EditorWindow
@@ -31,6 +47,9 @@ public class ChartEditorWindow : EditorWindow
     private AudioClip audioClip;
     private List<ChartNote> notes = new List<ChartNote>();
 
+    // ===== [ROTATE - Langkah 2] =====
+    private List<ChartMovement> movements = new List<ChartMovement>();
+
     // Snap & Subdivision synchronization
     private int snapDivision = 4; // Default subdivision = 4
     private static readonly int[] SnapValues = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32 };
@@ -42,7 +61,7 @@ public class ChartEditorWindow : EditorWindow
     // Timeline visualization
     private Vector2 scrollPosition;
     private float timelineWidth = 2000f;
-    private float timelineHeight = 300f;
+    private float timelineHeight = 330f;   // [ROTATE - Langkah 2] dulu 300f
     private float currentTime = 0f; // Playhead position in seconds
     private float timelineViewWidth = 800f;
     private float visibleMinX = 0f;
@@ -60,6 +79,9 @@ public class ChartEditorWindow : EditorWindow
     private static readonly Color TapColor = new Color(0.4f, 0.79f, 0.94f, 1f);
     private static readonly Color HoldColor = new Color(0.96f, 0.64f, 0.38f, 1f);
     private static readonly Color CatchColor = new Color(1f, 1f, 1f, 1f); // White
+    // ===== [ROTATE - Langkah 2] =====
+    private static readonly Color RotateColor = new Color(0.72f, 0.45f, 0.95f, 1f);    // searah jarum jam (ungu)
+    private static readonly Color RotateColorCCW = new Color(0.95f, 0.55f, 0.35f, 1f); // berlawanan jarum jam (oranye)
 
     // File path
     private string projectFilePath = "";
@@ -78,10 +100,11 @@ public class ChartEditorWindow : EditorWindow
     private float editorContentWidth;
 
     // Layout constants
-    private const float PanelHeight = 220f;
+    private const float PanelHeight = 260f;          // [ROTATE - Langkah 2] dulu 220f
     private const float KeyframeRowHeight = 22f;
-    private const float KeyframeListHeight = 118f;
+    private const float KeyframeListHeight = 158f;   // [ROTATE - Langkah 2] dulu 118f
     private const float RulerHeight = 24f;
+    private const float MovementTrackHeight = 28f;   // [ROTATE - Langkah 2]
     private const float FooterHeight = 20f;
     private const float NoteHeadWidth = 14f;
     private const float StandardButtonHeight = 22f;
@@ -95,6 +118,14 @@ public class ChartEditorWindow : EditorWindow
     private int holdLane;
     private float holdStartBeat;
     private float holdPreviewLength;
+
+    // ===== [ROTATE - Langkah 2] Movement editing =====
+    private bool movementToolActive = false;
+    private ChartMovementType selectedMovementType = ChartMovementType.Rotate;
+    private bool isPlacingMovement = false;
+    private float movementStartBeat;
+    private float movementPreviewLength;
+    private float rotateDegrees = 360f; // derajat untuk blok Rotate berikutnya
 
     // Keyframe panel
     private int keyframeFilter = 0;
@@ -117,7 +148,9 @@ public class ChartEditorWindow : EditorWindow
     private float CurrentBeat => currentTime / SecondsPerBeat;
     private float SnapBeats => 1f / snapDivision;
     private float TimelineNoteHeadWidth => Mathf.Clamp(SecondsPerBeat * pixelsPerSecond * SnapBeats * 0.68f, 1f, NoteHeadWidth);
-    private float LaneHeight => (timelineHeight - RulerHeight - FooterHeight) / LaneCount;
+    // ===== [ROTATE - Langkah 2] =====
+    private float LaneAreaTop => RulerHeight + MovementTrackHeight;
+    private float LaneHeight => (timelineHeight - LaneAreaTop - FooterHeight) / LaneCount;
 
     private int tapCount = 0;
     private int holdCount = 0;
@@ -232,7 +265,8 @@ public class ChartEditorWindow : EditorWindow
 
         EditorGUILayout.EndHorizontal();
 
-        if (Event.current.type == EventType.MouseDrag || isPlacingHold)
+        // [ROTATE - Langkah 7] tambah isPlacingMovement
+        if (Event.current.type == EventType.MouseDrag || isPlacingHold || isPlacingMovement)
         {
             Repaint();
         }
@@ -295,9 +329,11 @@ public class ChartEditorWindow : EditorWindow
                 TogglePlayback();
                 e.Use();
             }
-            else if (e.keyCode == KeyCode.Escape && isPlacingHold)
+            // ===== [ROTATE - Langkah 3] Esc juga membatalkan movement =====
+            else if (e.keyCode == KeyCode.Escape && (isPlacingHold || isPlacingMovement))
             {
                 isPlacingHold = false;
+                isPlacingMovement = false;
                 e.Use();
                 Repaint();
             }
@@ -310,18 +346,30 @@ public class ChartEditorWindow : EditorWindow
             else if (e.keyCode == KeyCode.Alpha1 && !EditorGUIUtility.editingTextField)
             {
                 selectedNoteType = ChartNoteType.Tap;
+                movementToolActive = false;   // [ROTATE - Langkah 3]
                 e.Use();
                 Repaint();
             }
             else if (e.keyCode == KeyCode.Alpha2 && !EditorGUIUtility.editingTextField)
             {
                 selectedNoteType = ChartNoteType.Hold;
+                movementToolActive = false;   // [ROTATE - Langkah 3]
                 e.Use();
                 Repaint();
             }
             else if (e.keyCode == KeyCode.Alpha3 && !EditorGUIUtility.editingTextField)
             {
                 selectedNoteType = ChartNoteType.Catch;
+                movementToolActive = false;   // [ROTATE - Langkah 3]
+                e.Use();
+                Repaint();
+            }
+            // ===== [ROTATE - Langkah 3] Tombol 4 = tool Rotate =====
+            else if (e.keyCode == KeyCode.Alpha4 && !EditorGUIUtility.editingTextField)
+            {
+                movementToolActive = true;
+                selectedMovementType = ChartMovementType.Rotate;
+                isPlacingHold = false;
                 e.Use();
                 Repaint();
             }
@@ -405,28 +453,54 @@ public class ChartEditorWindow : EditorWindow
         EditorGUILayout.Space(4);
         laneLength = Mathf.Clamp(EditorGUILayout.FloatField("Lane Count", laneLength), 1f, 8f);
 
+        // ===== Note Type [ROTATE - Langkah 4a] =====
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("Note Type", GUILayout.Width(105));
 
-        if (GUILayout.Toggle(selectedNoteType == ChartNoteType.Tap, "Tap", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
+        if (GUILayout.Toggle(!movementToolActive && selectedNoteType == ChartNoteType.Tap, "Tap", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
         {
             selectedNoteType = ChartNoteType.Tap;
+            movementToolActive = false;
             isPlacingHold = false;
+            isPlacingMovement = false;
         }
-        if (GUILayout.Toggle(selectedNoteType == ChartNoteType.Hold, "Hold", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
+        if (GUILayout.Toggle(!movementToolActive && selectedNoteType == ChartNoteType.Hold, "Hold", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
         {
             selectedNoteType = ChartNoteType.Hold;
+            movementToolActive = false;
+            isPlacingMovement = false;
         }
-        if (GUILayout.Toggle(selectedNoteType == ChartNoteType.Catch, "Catch", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
+        if (GUILayout.Toggle(!movementToolActive && selectedNoteType == ChartNoteType.Catch, "Catch", EditorStyles.toolbarButton, GUILayout.Width(48), GUILayout.Height(StandardButtonHeight)))
         {
             selectedNoteType = ChartNoteType.Catch;
+            movementToolActive = false;
+            isPlacingHold = false;
+            isPlacingMovement = false;
+        }
+        EditorGUILayout.EndHorizontal();
+
+        // ===== Movement Type [ROTATE - Langkah 4b] =====
+        EditorGUILayout.BeginHorizontal();
+        EditorGUILayout.LabelField("Movement Type", GUILayout.Width(105));
+        if (GUILayout.Toggle(movementToolActive && selectedMovementType == ChartMovementType.Rotate, "Rotate", EditorStyles.toolbarButton, GUILayout.Width(60), GUILayout.Height(StandardButtonHeight)))
+        {
+            movementToolActive = true;
+            selectedMovementType = ChartMovementType.Rotate;
             isPlacingHold = false;
         }
+        GUILayout.Space(6);
+        EditorGUILayout.LabelField("Deg", GUILayout.Width(26));
+        rotateDegrees = EditorGUILayout.FloatField(rotateDegrees, GUILayout.Width(60));
         EditorGUILayout.EndHorizontal();
 
         snapDivision = EditorGUILayout.IntPopup("Snap / Subdiv", snapDivision, SnapLabels, SnapValues);
 
-        if (selectedNoteType == ChartNoteType.Hold)
+        // [ROTATE - Langkah 4b] cabang hint movement paling atas
+        if (movementToolActive)
+        {
+            EditorGUILayout.LabelField("Rotate: klik track Movement (awal), klik lagi (akhir). Esc batal, klik kanan hapus.", hintStyle);
+        }
+        else if (selectedNoteType == ChartNoteType.Hold)
         {
             EditorGUILayout.LabelField("Hold Mode: Click 1st beat (start), click 2nd beat (end). Esc to cancel.", hintStyle);
         }
@@ -888,6 +962,141 @@ public class ChartEditorWindow : EditorWindow
         keyframeViewDirty = true;
     }
 
+    // ===== [ROTATE - Langkah 5] Movement helpers =====
+
+    // 5a. Cegah dua blok Rotate saling menumpuk (boleh menempel)
+    private bool CanPlaceMovement(ChartMovementType type, float startBeat, float endBeat, ChartMovement ignore = null)
+    {
+        const float tol = 0.0001f;
+        for (int i = 0; i < movements.Count; i++)
+        {
+            ChartMovement m = movements[i];
+            if (m.type != type || m == ignore) continue;
+
+            float mEnd = m.beat + m.length;
+            if (startBeat < mEnd - tol && endBeat > m.beat + tol) return false;
+        }
+        return true;
+    }
+
+    // 5b. Tambah blok baru
+    private void AddMovement(ChartMovementType type, float beat, float length, float degrees)
+    {
+        if (length <= 0f || Mathf.Approximately(degrees, 0f)) return;
+        if (!CanPlaceMovement(type, beat, beat + length)) return;
+
+        movements.Add(new ChartMovement { beat = beat, type = type, length = length, degrees = degrees });
+        SortMovements();
+        Repaint();
+    }
+
+    private void SortMovements()
+    {
+        movements.Sort((a, b) => a.beat.CompareTo(b.beat));
+    }
+
+    // Klik pertama: mulai menempatkan blok
+    private void BeginPlaceMovement(float localX)
+    {
+        float beat = SnapBeat(localX);
+        if (!CanPlaceMovement(selectedMovementType, beat, beat + SnapBeats)) return;
+
+        isPlacingMovement = true;
+        movementStartBeat = beat;
+        movementPreviewLength = SnapBeats;
+    }
+
+    // 5c. Posisi blok di track dan hit-test untuk klik kanan
+    private Rect GetMovementRect(float beat, float length)
+    {
+        float x = beat * SecondsPerBeat * pixelsPerSecond;
+        float w = Mathf.Max(2f, length * SecondsPerBeat * pixelsPerSecond);
+        return new Rect(x, RulerHeight + 2f, w, MovementTrackHeight - 4f);
+    }
+
+    private ChartMovement HitTestMovement(Vector2 position)
+    {
+        for (int i = movements.Count - 1; i >= 0; i--)
+        {
+            ChartMovement m = movements[i];
+            if (GetMovementRect(m.beat, m.length).Contains(position)) return m;
+        }
+        return null;
+    }
+
+    // ===== [ROTATE - Langkah 6a & 6b] Gambar track Movement =====
+    private void DrawMovements()
+    {
+        // Background track
+        EditorGUI.DrawRect(new Rect(0, RulerHeight, timelineWidth, MovementTrackHeight), new Color(0.15f, 0.15f, 0.19f, 1f));
+        EditorGUI.DrawRect(new Rect(0, RulerHeight, timelineWidth, 2f), gridColor);
+
+        for (int i = 0; i < movements.Count; i++)
+        {
+            ChartMovement m = movements[i];
+            Rect r = GetMovementRect(m.beat, m.length);
+            if (r.xMax < visibleMinX || r.xMin > visibleMaxX) continue;
+
+            // Searah = ungu, berlawanan = oranye
+            Color c = m.degrees >= 0f ? RotateColor : RotateColorCCW;
+            c.a = 0.85f;
+            EditorGUI.DrawRect(r, c);
+            if (r.width > 90f)
+            {
+                GUI.Label(r, "Rotate " + m.degrees.ToString("0.##", Inv) + "° / " + m.length.ToString("0.##", Inv) + "b", EditorStyles.miniLabel);
+            }
+        }
+
+        if (isPlacingMovement)
+        {
+            Rect preview = GetMovementRect(movementStartBeat, movementPreviewLength);
+            Color c = rotateDegrees >= 0f ? RotateColor : RotateColorCCW;
+            c.a = 0.5f;
+            EditorGUI.DrawRect(preview, c);
+        }
+
+        GUI.Label(new Rect(scrollPosition.x + 4f, RulerHeight + 4f, 90f, 18f), "Movement", mutedLabel);
+    }
+
+    // ===== [ROTATE - Langkah 6c] Hitung derajat putaran pada beat sekarang =====
+    private float GetPreviewRotation()
+    {
+        float beat = CurrentBeat;
+        float total = 0f;
+
+        for (int i = 0; i < movements.Count; i++)
+        {
+            ChartMovement m = movements[i];
+            if (m.type != ChartMovementType.Rotate || m.length <= 0f) continue;
+
+            if (beat >= m.beat + m.length)
+            {
+                total += m.degrees;                                                // blok sudah selesai
+            }
+            else if (beat > m.beat)
+            {
+                total += Mathf.Clamp01((beat - m.beat) / m.length) * m.degrees;    // blok sedang berjalan
+                break;
+            }
+            else
+            {
+                break; // blok berikutnya belum mulai (daftar sudah terurut)
+            }
+        }
+
+        return total;
+    }
+
+    // Memutar sebuah vektor sebesar 'degrees'. Positif = searah jarum jam di layar
+    // (sumbu Y GUI Unity mengarah ke bawah).
+    private static Vector2 RotateVector(Vector2 v, float degrees)
+    {
+        float rad = degrees * Mathf.Deg2Rad;
+        float cos = Mathf.Cos(rad);
+        float sin = Mathf.Sin(rad);
+        return new Vector2(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
+    }
+
     private float SnapBeat(float localX)
     {
         float beat = localX / pixelsPerSecond / SecondsPerBeat;
@@ -895,18 +1104,20 @@ public class ChartEditorWindow : EditorWindow
         return Mathf.Clamp(beat, 0f, TotalBeats);
     }
 
+    // [ROTATE - Langkah 9] pakai LaneAreaTop
     private int LaneFromY(float y)
     {
-        if (y < RulerHeight || y > timelineHeight - FooterHeight) return -1;
-        int lane = Mathf.FloorToInt((y - RulerHeight) / LaneHeight) + 1;
+        if (y < LaneAreaTop || y > timelineHeight - FooterHeight) return -1;
+        int lane = Mathf.FloorToInt((y - LaneAreaTop) / LaneHeight) + 1;
         return (lane >= 1 && lane <= LaneCount) ? lane : -1;
     }
 
+    // [ROTATE - Langkah 9] pakai LaneAreaTop
     private Rect GetNoteRect(float beat, int lane, ChartNoteType type, float length)
     {
         float laneHeight = LaneHeight;
         float x = beat * SecondsPerBeat * pixelsPerSecond;
-        float y = RulerHeight + (lane - 1) * laneHeight + 3f;
+        float y = LaneAreaTop + (lane - 1) * laneHeight + 3f;
         float headWidth = TimelineNoteHeadWidth;
         float width = headWidth;
 
@@ -1057,6 +1268,7 @@ public class ChartEditorWindow : EditorWindow
         EditorGUI.DrawRect(new Rect(0, 0, timelineWidth, RulerHeight), new Color(0.17f, 0.17f, 0.17f, 1f));
 
         DrawGridLines();
+        DrawMovements();   // [ROTATE - Langkah 7] baru
         DrawNotes();
         DrawPlayhead();
 
@@ -1123,7 +1335,7 @@ public class ChartEditorWindow : EditorWindow
         for (int gridLane = 0; gridLane <= laneCount; gridLane++)
         {
             float lineThickness = 2f;
-            float yPos = RulerHeight + laneHeight * gridLane;
+            float yPos = LaneAreaTop + laneHeight * gridLane;   // [ROTATE - Langkah 7] dulu RulerHeight
 
             Rect laneRect = new Rect(0, yPos, timelineWidth, lineThickness);
             EditorGUI.DrawRect(laneRect, gridColor);
@@ -1175,8 +1387,11 @@ public class ChartEditorWindow : EditorWindow
             return;
         }
 
+        // ===== [ROTATE - Langkah 8a] Area klik =====
         Rect rulerRect = new Rect(0, 0, timelineWidth, RulerHeight);
-        Rect laneAreaRect = new Rect(0, RulerHeight, timelineWidth, timelineHeight - RulerHeight - FooterHeight);
+        Rect movementAreaRect = new Rect(0, RulerHeight, timelineWidth, MovementTrackHeight);
+        Rect fullTrackRect = new Rect(0, RulerHeight, timelineWidth, timelineHeight - RulerHeight - FooterHeight);
+        Rect laneAreaRect = new Rect(0, LaneAreaTop, timelineWidth, timelineHeight - LaneAreaTop - FooterHeight);
 
         if (isPlacingHold && laneAreaRect.Contains(e.mousePosition))
         {
@@ -1195,6 +1410,24 @@ public class ChartEditorWindow : EditorWindow
             }
         }
 
+        // [ROTATE - Langkah 8a] Preview panjang blok mengikuti mouse
+        if (isPlacingMovement && fullTrackRect.Contains(e.mousePosition))
+        {
+            float mouseBeat = SnapBeat(e.mousePosition.x);
+            if (mouseBeat > movementStartBeat)
+            {
+                float desiredLength = mouseBeat - movementStartBeat;
+                if (CanPlaceMovement(selectedMovementType, movementStartBeat, movementStartBeat + desiredLength))
+                {
+                    movementPreviewLength = desiredLength;
+                }
+            }
+            else
+            {
+                movementPreviewLength = SnapBeats;
+            }
+        }
+
         switch (e.type)
         {
             case EventType.MouseDown:
@@ -1202,6 +1435,42 @@ public class ChartEditorWindow : EditorWindow
                 {
                     isScrubbing = true;
                     SetTimeFromMouse(e.mousePosition.x);
+                    e.Use();
+                }
+                // ===== [ROTATE - Langkah 8b] Klik kiri di track Movement =====
+                else if (e.button == 0 && movementToolActive && fullTrackRect.Contains(e.mousePosition))
+                {
+                    if (isPlacingMovement)
+                    {
+                        float targetBeat = SnapBeat(e.mousePosition.x);
+                        if (targetBeat > movementStartBeat)
+                        {
+                            AddMovement(selectedMovementType, movementStartBeat, targetBeat - movementStartBeat, rotateDegrees);
+                        }
+                        isPlacingMovement = false;
+                    }
+                    else if (movementAreaRect.Contains(e.mousePosition))
+                    {
+                        BeginPlaceMovement(e.mousePosition.x);
+                    }
+                    e.Use();
+                }
+                // ===== [ROTATE - Langkah 8c] Klik kanan menghapus blok =====
+                else if (e.button == 1 && movementAreaRect.Contains(e.mousePosition))
+                {
+                    if (isPlacingMovement)
+                    {
+                        isPlacingMovement = false;
+                    }
+                    else
+                    {
+                        ChartMovement hitMove = HitTestMovement(e.mousePosition);
+                        if (hitMove != null)
+                        {
+                            movements.Remove(hitMove);
+                            Repaint();
+                        }
+                    }
                     e.Use();
                 }
                 else if (e.button == 0 && laneAreaRect.Contains(e.mousePosition))
@@ -1305,16 +1574,22 @@ public class ChartEditorWindow : EditorWindow
     {
         EditorGUI.DrawRect(previewRect, new Color(0.12f, 0.13f, 0.16f, 1f));
 
-        float arenaSize = Mathf.Max(120f, Mathf.Min(previewRect.width - 24f, previewRect.height - 42f));
+        // [ROTATE - Langkah 9] arena diperkecil agar ujung lane tidak terpotong saat berputar
+        float arenaSize = Mathf.Max(120f, Mathf.Min(previewRect.width - 48f, previewRect.height - 62f));
         float armLength = arenaSize * 0.50f;
         float laneThickness = Mathf.Clamp(arenaSize * 0.14f, 22f, 36f);
 
         Vector2 center = previewRect.center;
         float missBeats = 1f;
 
+        // [ROTATE - Langkah 9] derajat putaran pada beat sekarang.
+        // Karena lane digambar lewat Handles (bukan GUI biasa), arah lane diputar
+        // langsung dengan RotateVector, bukan dengan GUI.matrix.
+        float rotation = GetPreviewRotation();
+
         for (int laneIndex = 0; laneIndex < LaneCount; laneIndex++)
         {
-            Vector2 direction = GetPreviewLaneDirection(laneIndex);
+            Vector2 direction = RotateVector(GetPreviewLaneDirection(laneIndex), rotation);
             Vector2 outerPoint = center - direction * armLength;
 
             Color laneColor = laneIndex < 4
@@ -1354,7 +1629,8 @@ public class ChartEditorWindow : EditorWindow
             if (!inPreviewRange) continue;
 
             int laneIndex = note.lane - 1;
-            Vector2 direction = GetPreviewLaneDirection(laneIndex);
+            // [ROTATE - Langkah 9] note memakai arah yang sudah diputar, jadi ikut berputar bersama lane
+            Vector2 direction = RotateVector(GetPreviewLaneDirection(laneIndex), rotation);
             Vector2 outerPoint = center - direction * armLength;
 
             float startProgress = Mathf.Clamp01(1f - (note.beat - currentBeat) / safeLeadBeats);
@@ -1391,8 +1667,6 @@ public class ChartEditorWindow : EditorWindow
                 notePoint + direction * (markerLength * 0.5f),
                 markerWidth,
                 noteColor);
-
-            DrawLanePreviewQuad(notePoint - direction * (markerLength * 0.5f), notePoint + direction * (markerLength * 0.5f), markerWidth, noteColor);
         }
 
         GUI.Label(
@@ -1409,10 +1683,10 @@ public class ChartEditorWindow : EditorWindow
             case 2: return new Vector2(0, -1f);
             case 3: return new Vector2(1f, 0);
 
-            case 4: return new Vector2(-1f, 1f).normalized; 
-            case 5: return new Vector2(-1f, -1f).normalized; 
-            case 6: return new Vector2(1f, -1f).normalized;  
-            case 7: return new Vector2(1f, 1f).normalized;  
+            case 4: return new Vector2(-1f, 1f).normalized;
+            case 5: return new Vector2(-1f, -1f).normalized;
+            case 6: return new Vector2(1f, -1f).normalized;
+            case 7: return new Vector2(1f, 1f).normalized;
 
             default: return Vector2.down;
         }
@@ -1430,11 +1704,11 @@ public class ChartEditorWindow : EditorWindow
 
         Vector3[] pts =
         {
-        a + half,
-        b + half,
-        b - half,
-        a - half
-    };
+            a + half,
+            b + half,
+            b - half,
+            a - half
+        };
 
         Handles.BeginGUI();
 
@@ -1566,7 +1840,10 @@ public class ChartEditorWindow : EditorWindow
         audioClip = null;
 
         notes.Clear();
+        movements.Clear();            // [ROTATE - Langkah 10]
         isPlacingHold = false;
+        isPlacingMovement = false;    // [ROTATE - Langkah 10]
+        movementToolActive = false;   // [ROTATE - Langkah 10]
         keyframeViewDirty = true;
         keyframeScroll = Vector2.zero;
 
@@ -1603,6 +1880,17 @@ public class ChartEditorWindow : EditorWindow
                 isPlacingHold = false;
                 keyframeScroll = Vector2.zero;
                 SortNotes();
+
+                // ===== [ROTATE - Langkah 10] Load movements =====
+                movements = data.movements != null ? new List<ChartMovement>(data.movements) : new List<ChartMovement>();
+                isPlacingMovement = false;
+                SortMovements();
+
+                // Kompatibilitas chart lama: movement tanpa degrees dianggap satu putaran penuh
+                for (int i = 0; i < movements.Count; i++)
+                {
+                    if (Mathf.Approximately(movements[i].degrees, 0f)) movements[i].degrees = 360f;
+                }
 
                 if (!string.IsNullOrEmpty(data.audioClipPath))
                 {
@@ -1648,7 +1936,8 @@ public class ChartEditorWindow : EditorWindow
                     duration = duration,
                     audioClipPath = audioClip != null ? AssetDatabase.GetAssetPath(audioClip) : "",
                     laneCount = LaneCount,
-                    notes = new List<ChartNote>(notes)
+                    notes = new List<ChartNote>(notes),
+                    movements = new List<ChartMovement>(movements)   // [ROTATE - Langkah 10]
                 };
 
                 string jsonContent = JsonUtility.ToJson(data, true);
@@ -1678,4 +1967,5 @@ public class ChartProjectData
     public string audioClipPath;
     public int laneCount;
     public List<ChartNote> notes = new List<ChartNote>();
+    public List<ChartMovement> movements = new List<ChartMovement>();   // [ROTATE - Langkah 1]
 }
