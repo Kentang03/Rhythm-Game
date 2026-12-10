@@ -100,7 +100,7 @@ public class ChartEditorWindow : EditorWindow
     private float editorContentWidth;
 
     // Layout constants
-    private const float PanelHeight = 260f;          // [ROTATE - Langkah 2] dulu 220f
+    private const float PanelHeight = 285f;          // [ROTATE - Langkah 2] dulu 220f
     private const float KeyframeRowHeight = 22f;
     private const float KeyframeListHeight = 158f;   // [ROTATE - Langkah 2] dulu 118f
     private const float RulerHeight = 24f;
@@ -131,7 +131,14 @@ public class ChartEditorWindow : EditorWindow
     private int keyframeFilter = 0;
     private bool followPlayhead = true;
     private Vector2 keyframeScroll;
-    private readonly List<ChartNote> keyframeView = new List<ChartNote>();
+    // ===== [ROTATE - Keyframe] Satu baris di list keyframe: bisa note ATAU movement (rotate) =====
+    private class KeyframeEntry
+    {
+        public float beat;
+        public ChartNote note;          // terisi jika baris ini adalah note
+        public ChartMovement movement;  // terisi jika baris ini adalah rotation
+    }
+    private readonly List<KeyframeEntry> keyframeView = new List<KeyframeEntry>();
     private bool keyframeViewDirty = true;
     private int lastCurrentRow = -2;
     private int pendingScrollRow = -1;
@@ -155,6 +162,9 @@ public class ChartEditorWindow : EditorWindow
     private int tapCount = 0;
     private int holdCount = 0;
     private int catchCount = 0;
+
+    // Keyframe panel
+    private int keyframeCategory = 0;   // 0 = Note, 1 = Movement
 
     [MenuItem("Window/Chart Editor")]
     public static void ShowWindow()
@@ -221,7 +231,8 @@ public class ChartEditorWindow : EditorWindow
         editorContentWidth = Mathf.Max(900f, position.width - LanePreviewSidebarWidth - LanePreviewSidebarGap - 8f);
 
         EditorGUILayout.BeginHorizontal();
-        EditorGUILayout.BeginVertical(GUILayout.Width(editorContentWidth), GUILayout.ExpandHeight(true));
+        EditorGUILayout.BeginVertical(GUILayout.Width(editorContentWidth));
+
 
         DrawToolbar();
 
@@ -251,6 +262,9 @@ public class ChartEditorWindow : EditorWindow
         // Column 3: Excel Grid Keyframes Panel
         DrawKeyframePanel(columnWidth);
 
+        GUILayout.Space(6);
+        DrawLanePreviewSidebar();
+
         EditorGUILayout.EndHorizontal();
 
         GUILayout.Space(6);
@@ -260,8 +274,7 @@ public class ChartEditorWindow : EditorWindow
 
         EditorGUILayout.EndVertical();
 
-        GUILayout.Space(LanePreviewSidebarGap);
-        DrawLanePreviewSidebar();
+
 
         EditorGUILayout.EndHorizontal();
 
@@ -512,7 +525,7 @@ public class ChartEditorWindow : EditorWindow
         if (GUILayout.Button("Clear Note", GUILayout.Height(StandardButtonHeight), GUILayout.Width(70)))
         {
             notes.Clear();
-            keyframeView.Clear();
+            keyframeViewDirty = true;
         }
 
         EditorGUILayout.EndVertical();
@@ -634,25 +647,31 @@ public class ChartEditorWindow : EditorWindow
         for (int i = 0; i < notes.Count; i++)
         {
             ChartNote note = notes[i];
-            if (note.type == ChartNoteType.Tap)
-            {
-                tapCount++;
-            }
-            else if (note.type == ChartNoteType.Hold)
-            {
-                holdCount++;
-            }
-            else if (note.type == ChartNoteType.Catch)
-            {
-                catchCount++;
-            }
+            if (note.type == ChartNoteType.Tap) tapCount++;
+            else if (note.type == ChartNoteType.Hold) holdCount++;
+            else if (note.type == ChartNoteType.Catch) catchCount++;
         }
-        string[] FilterLabels = { $"All ({notes.Count})", $"Tap ({tapCount})", $"Hold ({holdCount})", $"Catch ({catchCount})" };
+
+        int rotateCount = 0;
+        for (int i = 0; i < movements.Count; i++)
+        {
+            if (movements[i].type == ChartMovementType.Rotate) rotateCount++;
+        }
+
+        int totalKeyframes = notes.Count + movements.Count;
+
+        string[] categoryLabels = { $"Note ({notes.Count})", $"Movement ({movements.Count})" };
+        string[] filterLabels = keyframeCategory == 0
+            ? new[] { $"All ({notes.Count})", $"Tap ({tapCount})", $"Hold ({holdCount})", $"Catch ({catchCount})" }
+            : new[] { $"All ({movements.Count})", $"Rotate ({rotateCount})" };
+
+        if (keyframeFilter >= filterLabels.Length) keyframeFilter = 0;
 
         EditorGUILayout.BeginVertical("box", GUILayout.Width(width), GUILayout.Height(PanelHeight));
 
+        // Judul + tombol prev/next
         EditorGUILayout.BeginHorizontal();
-        EditorGUILayout.LabelField("Keyframes (" + notes.Count + ")", headerBoxStyle);
+        EditorGUILayout.LabelField("Keyframes (" + totalKeyframes + ")", headerBoxStyle);
         if (GUILayout.Button(new GUIContent("‹", "Previous keyframe"), EditorStyles.miniButtonLeft, GUILayout.Width(24), GUILayout.Height(StandardButtonHeight - 2f)))
         {
             JumpToAdjacentKeyframe(-1);
@@ -663,9 +682,22 @@ public class ChartEditorWindow : EditorWindow
         }
         EditorGUILayout.EndHorizontal();
 
+        // Baris 1: kategori (Note / Movement)
+        EditorGUI.BeginChangeCheck();
+        int newCategory = GUILayout.Toolbar(keyframeCategory, categoryLabels, GUILayout.Height(StandardButtonHeight));
+        if (EditorGUI.EndChangeCheck())
+        {
+            keyframeCategory = newCategory;
+            keyframeFilter = 0;          // reset sub-filter saat ganti kategori
+            keyframeViewDirty = true;
+            keyframeScroll = Vector2.zero;
+            GUIUtility.ExitGUI();        // hindari mismatch layout setelah label berganti
+        }
+
+        // Baris 2: sub-filter sesuai kategori + Follow
         EditorGUILayout.BeginHorizontal();
         EditorGUI.BeginChangeCheck();
-        keyframeFilter = GUILayout.Toolbar(keyframeFilter, FilterLabels, GUILayout.Width(250), GUILayout.Height(StandardButtonHeight));
+        keyframeFilter = GUILayout.Toolbar(keyframeFilter, filterLabels, GUILayout.Width(Mathf.Min(330f, width - 85f)), GUILayout.Height(StandardButtonHeight));
         if (EditorGUI.EndChangeCheck())
         {
             keyframeViewDirty = true;
@@ -678,7 +710,7 @@ public class ChartEditorWindow : EditorWindow
 
         EditorGUILayout.Space(2);
 
-        // Excel Table Header with Box Separators
+        // Header tabel
         Rect header = GUILayoutUtility.GetRect(0, 20, GUILayout.ExpandWidth(true));
         EditorGUI.DrawRect(header, new Color(0.22f, 0.22f, 0.22f, 1f));
 
@@ -689,7 +721,6 @@ public class ChartEditorWindow : EditorWindow
         GUI.Label(new Rect(header.x + col1W + 6, header.y + 2, col2W - 6, header.height - 2), "Lane", mutedLabel);
         GUI.Label(new Rect(header.x + col1W + col2W + 6, header.y + 2, header.width - col1W - col2W - 6, header.height - 2), "Type", mutedLabel);
 
-        // Vertical Excel grid lines for Header
         EditorGUI.DrawRect(new Rect(header.x + col1W, header.y, 1f, header.height), gridBorderColor);
         EditorGUI.DrawRect(new Rect(header.x + col1W + col2W, header.y, 1f, header.height), gridBorderColor);
         EditorGUI.DrawRect(new Rect(header.x, header.y + header.height - 1f, header.width, 1f), gridBorderColor);
@@ -705,7 +736,10 @@ public class ChartEditorWindow : EditorWindow
     {
         if (keyframeView.Count == 0)
         {
-            GUI.Label(listRect, "No keyframes yet.\nClick a lane in the timeline to add notes.", emptyStyle);
+            string emptyText = keyframeCategory == 0
+                ? "No notes yet.\nClick a lane to add notes."
+                : "No movements yet.\nClick the Movement track to add rotations.";
+            GUI.Label(listRect, emptyText, emptyStyle);
             return;
         }
 
@@ -734,14 +768,16 @@ public class ChartEditorWindow : EditorWindow
         int last = Mathf.Min(keyframeView.Count - 1, Mathf.CeilToInt((keyframeScroll.y + listRect.height) / KeyframeRowHeight));
 
         Event e = Event.current;
-        ChartNote toDelete = null;
-        ChartNote toJump = null;
+        KeyframeEntry toDelete = null;
+        KeyframeEntry toJump = null;
 
         float col3W = viewWidth - col1W - col2W - 24f;
 
         for (int i = first; i <= last; i++)
         {
-            ChartNote n = keyframeView[i];
+            KeyframeEntry entry = keyframeView[i];
+            ChartNote n = entry.note;
+            ChartMovement mv = entry.movement;
             Rect row = new Rect(0, i * KeyframeRowHeight, viewWidth, KeyframeRowHeight);
             bool isCurrent = i == cur;
             bool isPast = i < cur;
@@ -759,17 +795,26 @@ public class ChartEditorWindow : EditorWindow
             GUIStyle style = isPast ? rowPastStyle : rowStyle;
 
             // Excel Column 1: Beat
-            GUI.Label(new Rect(row.x + 6, row.y, col1W - 6, row.height), FormatBeat(n.beat), style);
+            GUI.Label(new Rect(row.x + 6, row.y, col1W - 6, row.height), FormatBeat(entry.beat), style);
 
-            // Excel Column 2: Lane
-            GUI.Label(new Rect(row.x + col1W + 6, row.y, col2W - 6, row.height), "L" + n.lane, style);
+            // Excel Column 2: Lane (rotation tidak punya lane)
+            GUI.Label(new Rect(row.x + col1W + 6, row.y, col2W - 6, row.height), mv != null ? "-" : "L" + n.lane, style);
 
             // Excel Column 3: Type
-            Color typeColor = n.type == ChartNoteType.Tap ? TapColor : (n.type == ChartNoteType.Hold ? HoldColor : CatchColor);
+            Color typeColor;
+            string typeText;
+            if (mv != null)
+            {
+                typeColor = mv.degrees >= 0f ? RotateColor : RotateColorCCW;
+                typeText = "Rotate " + (mv.degrees >= 0f ? "+" : "") + mv.degrees.ToString("0.##", Inv) + "\u00B0 (" + mv.length.ToString("0.##", Inv) + "b)";
+            }
+            else
+            {
+                typeColor = n.type == ChartNoteType.Tap ? TapColor : (n.type == ChartNoteType.Hold ? HoldColor : CatchColor);
+                typeText = n.type == ChartNoteType.Tap ? "Tap" :
+                           (n.type == ChartNoteType.Hold ? "Hold (" + n.length.ToString("0.##", Inv) + "b)" : "Catch");
+            }
             EditorGUI.DrawRect(new Rect(row.x + col1W + col2W + 6, row.y + row.height * 0.5f - 4f, 8, 8), typeColor);
-
-            string typeText = n.type == ChartNoteType.Tap ? "Tap" :
-                             (n.type == ChartNoteType.Hold ? "Hold (" + n.length.ToString("0.##", Inv) + "b)" : "Catch");
             GUI.Label(new Rect(row.x + col1W + col2W + 18, row.y, Mathf.Max(0f, col3W - 18), row.height), typeText, style);
 
             // Excel Column 4: Delete button
@@ -786,11 +831,11 @@ public class ChartEditorWindow : EditorWindow
             {
                 if (deleteRect.Contains(e.mousePosition))
                 {
-                    toDelete = n;
+                    toDelete = entry;
                 }
                 else
                 {
-                    toJump = n;
+                    toJump = entry;
                 }
                 e.Use();
             }
@@ -800,7 +845,8 @@ public class ChartEditorWindow : EditorWindow
 
         if (toDelete != null)
         {
-            notes.Remove(toDelete);
+            if (toDelete.movement != null) movements.Remove(toDelete.movement);
+            else notes.Remove(toDelete.note);
             keyframeViewDirty = true;
             Repaint();
         }
@@ -816,18 +862,46 @@ public class ChartEditorWindow : EditorWindow
         keyframeViewDirty = false;
 
         keyframeView.Clear();
-        for (int i = 0; i < notes.Count; i++)
+
+        if (keyframeCategory == 0)
         {
-            ChartNote n = notes[i];
-            bool include = keyframeFilter == 0
-                || (keyframeFilter == 1 && n.type == ChartNoteType.Tap)
-                || (keyframeFilter == 2 && n.type == ChartNoteType.Hold)
-                || (keyframeFilter == 3 && n.type == ChartNoteType.Catch);
-            if (include)
+            // ===== Kategori Note: filter 0 All, 1 Tap, 2 Hold, 3 Catch =====
+            for (int i = 0; i < notes.Count; i++)
             {
-                keyframeView.Add(n);
+                ChartNote n = notes[i];
+                bool include = keyframeFilter == 0
+                    || (keyframeFilter == 1 && n.type == ChartNoteType.Tap)
+                    || (keyframeFilter == 2 && n.type == ChartNoteType.Hold)
+                    || (keyframeFilter == 3 && n.type == ChartNoteType.Catch);
+                if (include)
+                {
+                    keyframeView.Add(new KeyframeEntry { beat = n.beat, note = n });
+                }
             }
         }
+        else
+        {
+            // ===== Kategori Movement: filter 0 All, 1 Rotate =====
+            for (int i = 0; i < movements.Count; i++)
+            {
+                ChartMovement m = movements[i];
+                bool include = keyframeFilter == 0
+                    || (keyframeFilter == 1 && m.type == ChartMovementType.Rotate);
+                if (include)
+                {
+                    keyframeView.Add(new KeyframeEntry { beat = m.beat, movement = m });
+                }
+            }
+        }
+
+        keyframeView.Sort((a, b) =>
+        {
+            int c = a.beat.CompareTo(b.beat);
+            if (c != 0) return c;
+            int la = a.note != null ? a.note.lane : 0;
+            int lb = b.note != null ? b.note.lane : 0;
+            return la.CompareTo(lb);
+        });
 
         lastCurrentRow = -2;
     }
@@ -854,7 +928,7 @@ public class ChartEditorWindow : EditorWindow
     {
         EnsureKeyframeView();
         float beat = CurrentBeat;
-        ChartNote target = null;
+        KeyframeEntry target = null;
 
         if (direction < 0)
         {
@@ -986,13 +1060,14 @@ public class ChartEditorWindow : EditorWindow
         if (!CanPlaceMovement(type, beat, beat + length)) return;
 
         movements.Add(new ChartMovement { beat = beat, type = type, length = length, degrees = degrees });
-        SortMovements();
+        SortMovements();   // sekaligus menandai keyframe list perlu di-refresh
         Repaint();
     }
 
     private void SortMovements()
     {
         movements.Sort((a, b) => a.beat.CompareTo(b.beat));
+        keyframeViewDirty = true;
     }
 
     // Klik pertama: mulai menempatkan blok
@@ -1031,9 +1106,15 @@ public class ChartEditorWindow : EditorWindow
         EditorGUI.DrawRect(new Rect(0, RulerHeight, timelineWidth, MovementTrackHeight), new Color(0.15f, 0.15f, 0.19f, 1f));
         EditorGUI.DrawRect(new Rect(0, RulerHeight, timelineWidth, 2f), gridColor);
 
+        float runningRot = 0f;   
+
         for (int i = 0; i < movements.Count; i++)
         {
             ChartMovement m = movements[i];
+
+            float startRot = runningRot;
+            if (m.type == ChartMovementType.Rotate && m.length > 0f) runningRot += m.degrees;
+
             Rect r = GetMovementRect(m.beat, m.length);
             if (r.xMax < visibleMinX || r.xMin > visibleMaxX) continue;
 
@@ -1041,9 +1122,20 @@ public class ChartEditorWindow : EditorWindow
             Color c = m.degrees >= 0f ? RotateColor : RotateColorCCW;
             c.a = 0.85f;
             EditorGUI.DrawRect(r, c);
-            if (r.width > 90f)
+
+            if (m.degrees > 360f || m.degrees < -360f)
             {
                 GUI.Label(r, "Rotate " + m.degrees.ToString("0.##", Inv) + "° / " + m.length.ToString("0.##", Inv) + "b", EditorStyles.miniLabel);
+            }
+            else
+            if (r.width > 90f)
+            {
+                string label = "Rotate " + m.degrees.ToString("0.##", Inv) + "° / " + m.length.ToString("0.##", Inv) + "b";
+                if (r.width > 200f)
+                {
+                    label += "   |   " + startRot.ToString("0.#", Inv) + "\u00B0 \u2192 " + runningRot.ToString("0.#", Inv) + "\u00B0";
+                }
+                GUI.Label(r, label, EditorStyles.miniLabel);
             }
         }
 
@@ -1057,7 +1149,7 @@ public class ChartEditorWindow : EditorWindow
 
         GUI.Label(new Rect(scrollPosition.x + 4f, RulerHeight + 4f, 90f, 18f), "Movement", mutedLabel);
     }
-
+    
     // ===== [ROTATE - Langkah 6c] Hitung derajat putaran pada beat sekarang =====
     private float GetPreviewRotation()
     {
@@ -1249,7 +1341,7 @@ public class ChartEditorWindow : EditorWindow
 
         timelineWidth = duration * pixelsPerSecond;
 
-        Rect scrollViewRect = GUILayoutUtility.GetRect(Mathf.Max(280f, editorContentWidth - 20f), timelineHeight + 15);
+        Rect scrollViewRect = GUILayoutUtility.GetRect(Mathf.Max(280f, position.width - 20f), timelineHeight + 15);
         if (Event.current.type == EventType.Repaint)
         {
             timelineViewWidth = scrollViewRect.width;
@@ -1468,6 +1560,7 @@ public class ChartEditorWindow : EditorWindow
                         if (hitMove != null)
                         {
                             movements.Remove(hitMove);
+                            keyframeViewDirty = true;
                             Repaint();
                         }
                     }
@@ -1542,7 +1635,7 @@ public class ChartEditorWindow : EditorWindow
 
     private void DrawLanePreviewSidebar()
     {
-        EditorGUILayout.BeginVertical("box", GUILayout.Width(LanePreviewSidebarWidth), GUILayout.ExpandHeight(true));
+        EditorGUILayout.BeginVertical("box", GUILayout.Width(LanePreviewSidebarWidth), GUILayout.Height(350f));
 
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("Lane Preview", headerBoxStyle);
